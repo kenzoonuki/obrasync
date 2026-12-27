@@ -1781,6 +1781,28 @@ async function _sbFetch(method, path, body) {
   try { return JSON.parse(text); } catch(e) { return null; }
 }
 
+// Tenta gravar uma chave no Supabase com algumas novas tentativas antes de
+// desistir. Antes, uma falha de rede era só logada no console — a gravação
+// "terminava" (com erro silencioso) sem nunca realmente salvar nem avisar o
+// usuário, que seguia em frente achando que tinha dado certo.
+const _warnedSaveKeys = new Set();
+async function _sbSetWithRetry(key, value, logKey) {
+  const delays = [0, 1000, 3000];
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i]) await new Promise(r => setTimeout(r, delays[i]));
+    try {
+      await _sbFetch('POST', 'kv_store', { key, value });
+      return;
+    } catch (e) {
+      console.error('DB.set error (tentativa ' + (i + 1) + '/' + delays.length + ')', logKey, e.message);
+    }
+  }
+  if (!_warnedSaveKeys.has(logKey)) {
+    _warnedSaveKeys.add(logKey);
+    alert('Não foi possível salvar as últimas alterações ("' + logKey + '") — verifique sua conexão com a internet.\n\nNÃO feche nem recarregue a página agora. Tente novamente assim que a conexão voltar.');
+  }
+}
+
 // Project-scoped key helpers
 function _pk(k) { return window._currentProjectId + ':' + k; }
 // Global keys not scoped to project
@@ -1810,13 +1832,19 @@ const DB = {
       // overwrite a newer one in Supabase (silent data loss).
       const prev = this._writeQueue[k] || Promise.resolve();
       window._pendingWrites = (window._pendingWrites || 0) + 1;
-      this._writeQueue[k] = prev.then(() =>
-        _sbFetch('POST', 'kv_store', { key, value: v }).catch(e => console.error('DB.set error', k, e.message))
-      ).finally(() => { window._pendingWrites--; });
+      this._writeQueue[k] = prev.then(() => _sbSetWithRetry(key, v, k))
+        .finally(() => { window._pendingWrites--; });
     }
   },
 
   async loadAll() {
+    // Espera toda gravação ainda pendente terminar de ir pro Supabase antes
+    // de buscar os dados. Sem isso, entrar/reentrar num projeto (ou trocar
+    // de projeto) podia disparar um GET que corria na frente de um POST
+    // recente ainda em voo — e se a aba fosse fechada logo depois (achando
+    // que "não carregou" e desistindo), esse POST nunca chegava a ser
+    // enviado, perdendo itens criados segundos antes.
+    await Promise.all(Object.values(this._writeQueue));
     // Monta o cache novo à parte — só substitui o cache atual (this._c) depois
     // que os dados novos chegarem com sucesso. Isso evita uma janela onde
     // DB.get() (ex: getProjects() ao navegar de volta pra Home) vê um cache
