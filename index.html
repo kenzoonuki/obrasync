@@ -1761,7 +1761,7 @@ async function initSupabase() {
 // Current project ID — set when user selects a project
 window._currentProjectId = window._currentProjectId || 'default';
 
-async function _sbFetch(method, path, body) {
+async function _sbFetch(method, path, body, _retried) {
   const url = window._sbUrl + '/rest/v1/' + path;
   const token = window._sbSession ? window._sbSession.access_token : window._sbKey;
   const headers = {
@@ -1773,6 +1773,14 @@ async function _sbFetch(method, path, body) {
   const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
   if (!res.ok) {
     const txt = await res.text();
+    // Sessão expirou (JWT expired) — tenta renovar uma vez e repetir a
+    // requisição antes de desistir. Protege contra abas em segundo plano,
+    // onde o navegador atrasa o temporizador que renova o token
+    // periodicamente, deixando-o expirar mesmo com essa renovação ativa.
+    if (res.status === 401 && !_retried && window._sbSession) {
+      const refreshed = await tryRestoreSession();
+      if (refreshed) return _sbFetch(method, path, body, true);
+    }
     throw new Error(res.status + ' ' + txt);
   }
   if (res.status === 204 || res.headers.get('content-length') === '0') return null;
@@ -9048,6 +9056,15 @@ async function init() {
       document.getElementById('login-screen').style.display = 'flex';
       return;
     }
+    // Renova a sessão periodicamente enquanto a aba fica aberta. Sem isso,
+    // o token (JWT) expira sozinho depois de um tempo de uso contínuo
+    // (padrão de 1h no Supabase) e toda leitura/gravação passa a falhar
+    // com "JWT expired" — causa real de várias perdas de dados relatadas,
+    // já que as escritas falhavam silenciosamente até a página ser
+    // recarregada manualmente. tryRestoreSession() já só renova de fato
+    // quando o token está a ≤5min de expirar, então chamar com frequência
+    // aqui não gera tráfego extra desnecessário.
+    setInterval(tryRestoreSession, 4 * 60 * 1000);
     await startApp();
   } else {
     // No Supabase — run locally without auth
